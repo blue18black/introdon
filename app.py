@@ -3,7 +3,7 @@ import socket
 import sys
 import time
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory
 
 import ytmusic_service
 
@@ -31,6 +31,19 @@ for _asset in ("style.css", "api.js", "youtube-player.js", "quiz.js", "app.js"):
 @app.route("/")
 def index():
     return _INDEX_HTML
+
+
+# ホーム画面に追加(ダウンロード)するための2つ。sw.js はサイト全体を受け持つので、/static/ ではなく / から配る
+@app.route("/manifest.webmanifest")
+def web_manifest():
+    return send_from_directory(app.static_folder, "manifest.webmanifest", mimetype="application/manifest+json")
+
+
+@app.route("/sw.js")
+def service_worker():
+    response = send_from_directory(app.static_folder, "sw.js", mimetype="text/javascript")
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @app.after_request
