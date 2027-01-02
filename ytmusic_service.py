@@ -69,13 +69,24 @@ def is_instrumental(title: str) -> bool:
     return any(k.lower() in t for k in INSTRUMENTAL_KEYWORDS)
 
 
-_LIVE_TITLE_RE = re.compile(r"live|ライブ", re.IGNORECASE)
+# 「ALIVE」「ドライブ」のような、たまたま同じ文字を含むだけの言葉には反応しないようにする。
+_LIVE_WORD = r"(?<![a-z])live(?![a-z])|(?:ワンマン|(?<![ァ-ヶー]))ライ[ブヴ](?![ァ-ヶー])"
+_LIVE_TITLE_RE = re.compile(_LIVE_WORD, re.IGNORECASE)
+_LIVE_ALBUM_RE = re.compile(
+    _LIVE_WORD + r"|(?<![a-z])(?:tour|concert)(?![a-z])|ツアー|コンサート|公演", re.IGNORECASE
+)
+
+
+def is_live_album(title: str) -> bool:
+    """ライブ盤(ツアー・公演の収録盤)かどうかをアルバム名で見る。ライブ盤の曲は、
+    曲名だけでは通常の曲と区別できないことがあるため、盤ごと出題から外す。
+    同じ曲の通常音源は、元のシングル/アルバムの側から取れる。"""
+    return bool(_LIVE_ALBUM_RE.search(title or ""))
 
 
 def is_live_recording(title: str) -> bool:
-    """曲名自体に"live"/"ライブ"のような言葉が含まれるかを見る(アルバム名では
-    なく曲名を見る。アルバム名が「REVENGE LIVE」でも曲名自体は普通のことがあり、
-    それだけでは除外しない)。"""
+    """曲名自体に"live"/"ライブ"のような言葉が含まれるかを見る
+    (アルバム名のほうはis_live_albumで見る)。"""
     return bool(_LIVE_TITLE_RE.search(title))
 
 
@@ -294,6 +305,9 @@ def _clean_and_dedupe(tracks):
     tracks = [t for t in tracks if t.get("videoId") and t.get("title")]
     tracks = filter_instrumental(tracks)
     tracks = filter_medley(tracks)
+    # 下の整形で「(○○ LIVE 2024)」のような括弧書きが消えると見分けられなくなるため、
+    # 元の曲名のうちにライブ音源を外しておく。
+    tracks = [t for t in tracks if not is_live_recording(t["title"])]
 
     cleaned = []
     for t in tracks:
@@ -583,6 +597,39 @@ def _collect_discography_entries(yt, artist, artist_id, section_key):
         return results
 
 
+def _use_audio_versions(album):
+    """アルバムの曲一覧(get_album)は、MVがある曲についてはMV(OMV)のvideoIdを返す。
+    通常音源(ATV)のvideoIdは、同じアルバムの再生リストの側に入っているため、
+    曲名が一致するものをそちらに置き換える。MVは曲の前に無音やセリフが入ることが
+    あり、イントロクイズに向かない。取得に失敗した場合は元のまま使う。"""
+    tracks = album.get("tracks") or []
+    playlist_id = album.get("audioPlaylistId")
+    if not playlist_id or not any(_is_omv(t) for t in tracks):
+        return tracks
+    playlist_tracks = []
+    for attempt in range(2):
+        try:
+            playlist_tracks = _yt.get_playlist(playlist_id, limit=len(tracks)).get("tracks") or []
+            break
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.5)
+    audio_by_title = {
+        t.get("title"): t for t in playlist_tracks
+        if t.get("videoId") and t.get("videoType") == "MUSIC_VIDEO_TYPE_ATV"
+    }
+    result = []
+    for t in tracks:
+        audio = audio_by_title.get(t.get("title")) if _is_omv(t) else None
+        if audio:
+            t = dict(t)
+            t["videoId"] = audio["videoId"]
+            t["videoType"] = audio["videoType"]
+            t["duration_seconds"] = audio.get("duration_seconds") or t.get("duration_seconds")
+        result.append(t)
+    return result
+
+
 def fetch_all_tracks(artist_id):
     """playlist_builder.py の get_artist_tracks を踏襲: アーティストの全アルバム/シングル
     収録曲を取得する。アルバムが多いアーティストほど逐次取得が遅くなるため、
@@ -618,14 +665,16 @@ def fetch_all_tracks(artist_id):
     ordered_entries = []
     for entry in all_entries:
         album_id = entry.get("browseId")
-        if not album_id or album_id in seen_album_ids:
+        if not album_id or album_id in seen_album_ids or is_live_album(entry.get("title")):
             continue
         seen_album_ids.add(album_id)
         ordered_entries.append(entry)
 
     def fetch_album(entry):
         try:
-            return entry, _yt.get_album(entry["browseId"])
+            album = _yt.get_album(entry["browseId"])
+            album["tracks"] = _use_audio_versions(album)
+            return entry, album
         except Exception:
             return entry, None
 
@@ -832,6 +881,31 @@ def _parse_views_str(s):
 _RANKED_QUALITY_CHECK_LIMIT = 120
 
 
+def _drop_translated_versions(tracks):
+    """「勇者」と「The Brave」のような、同じ曲の日本語版と英語版を1曲にまとめる。
+    イントロが同じで、クイズでは聞き分けられないため。カタログは両者に同じ合計
+    再生回数を付けるので、再生回数が同じで長さもほぼ同じなら同じ曲とみなす
+    (回数の少ない曲は偶然一致しうるため対象外)。日本語の曲名を優先して残す。"""
+    def is_native(t):
+        return any(ord(ch) > 127 for ch in t["title"])
+
+    result = []
+    for t in tracks:
+        views = t.get("_approxViewCount", 0)
+        twin = next((
+            i for i, other in enumerate(result)
+            if views >= 1_000_000
+            and other.get("_approxViewCount", 0) == views
+            and is_native(other) != is_native(t)
+            and abs((other.get("duration_seconds") or 0) - (t.get("duration_seconds") or 0)) <= 3
+        ), None)
+        if twin is None:
+            result.append(t)
+        elif is_native(t):
+            result[twin] = t
+    return result
+
+
 def fetch_ranked_tracks(artist_id, artist_name):
     """Top25/Top50用のランキング。YouTube Music公式の「人気の曲」プレイリストは
     使わず、全曲(fetch_all_tracks)について曲ごとに再生回数を取得し、
@@ -889,7 +963,10 @@ def fetch_ranked_tracks(artist_id, artist_name):
     for new_track, view_count in resolved:
         if new_track is None:
             continue
-        new_track["_viewCount"] = view_count
+        # 同じ音源が複数の盤に入っていると、動画ごとの再生回数は盤ごとに分かれてしまい、
+        # 代表曲が圏外に落ちることがある。カタログの"plays"は曲全体の合計なので、
+        # 大きいほうを使う。
+        new_track["_viewCount"] = max(view_count, new_track.get("_approxViewCount", 0))
         tracks.append(new_track)
 
     groups = defaultdict(list)
@@ -912,7 +989,7 @@ def fetch_ranked_tracks(artist_id, artist_name):
         deduped.append(t)
 
     ranked = sorted(deduped, key=lambda t: t["_viewCount"], reverse=True)
-    return ranked
+    return _drop_translated_versions(ranked)
 
 
 def _resolve_all_tracks_quality(tracks, artist_name):
@@ -952,6 +1029,15 @@ def _resolve_all_tracks_quality(tracks, artist_name):
 
 _VIDEO_TITLE_RE = re.compile(r"[「『]([^」』]+)[」』]")
 _LIVE_VIDEO_RE = re.compile(r"live|tour|ライブ|ツアー", re.IGNORECASE)
+# 曲そのものではない動画(予告編・全曲紹介・ダンス練習など)や、会場での収録映像。
+# 曲名が「予告」のような曲を巻き込まないよう、「」『』の中を除いた部分だけを見る。
+_NON_SONG_VIDEO_RE = re.compile(
+    r"trailer|トレーラー|teaser|ティザー|cross\s*fade|クロスフェード|xfd|digest|ダイジェスト"
+    r"|予告|プロジェクトPV|making|メイキング|dance\s*practice|ダンスプラクティス"
+    r"|ホール|武道館|アリーナ|ドーム|[(（]from\s|(?<!music )movie",
+    re.IGNORECASE,
+)
+_QUOTED_RE = re.compile(r"[「『][^」』]*[」』]")
 
 
 def fetch_video_tracks(artist_id):
@@ -977,6 +1063,8 @@ def fetch_video_tracks(artist_id):
         if not raw_title or not t.get("videoId"):
             continue
         if _LIVE_VIDEO_RE.search(raw_title):
+            continue
+        if _NON_SONG_VIDEO_RE.search(_QUOTED_RE.sub(" ", raw_title)):
             continue
         m = _VIDEO_TITLE_RE.search(raw_title)
         if not m:
